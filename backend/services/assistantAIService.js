@@ -1,9 +1,12 @@
 import { getAIServiceHeaders } from "../../shared/server/ai-client.mjs";
 import buildLogger from "../utils/logger.js";
+import { APP_ROUTES } from "./routeMap.js";
+import { sanitizeCourseChunk, extractSafeNavigationRoute } from "../../chunkGuard.mjs";
 
 const logger = buildLogger("ASSISTANT_AI");
 
 const TIMEOUT_MS = 20000;
+const ALLOWED_APP_ROUTES = new Set(Object.values(APP_ROUTES));
 
 export const askAssistantAI = async ({
   context,
@@ -12,6 +15,9 @@ export const askAssistantAI = async ({
   requestId,
   courseId,
   userId,
+  lessonContext,
+  stream = false,
+  signal,
 }) => {
   const url = process.env.AI_SERVICE_URL;
   const key = process.env.AI_SERVICE_KEY;
@@ -24,21 +30,34 @@ export const askAssistantAI = async ({
     };
   }
 
+  const safeMessage = sanitizeCourseChunk(message);
+  const safeContext =
+    context && typeof context === "object" && Array.isArray(context.courseChunks)
+      ? {
+          ...context,
+          courseChunks: context.courseChunks.map((chunk) => sanitizeCourseChunk(chunk)),
+        }
+      : context;
+
   try {
     const response = await fetch(`${url.replace(/\/+$/, "")}/assistant/chat`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        ...(await getAIServiceHeaders(key)),
+        ...(stream ? { Accept: "text/event-stream" } : {}),
+        ...(await getAIServiceHeaders(key, requestId)),
       },
       body: JSON.stringify({
-        message,
+        message: safeMessage,
         history,
-        context,
+        context: safeContext,
+        ...(lessonContext !== undefined ? { lessonContext } : {}),
         ...(courseId !== undefined ? { courseId } : {}),
         ...(userId !== undefined ? { userId } : {}),
       }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)])
+        : AbortSignal.timeout(TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -58,6 +77,13 @@ export const askAssistantAI = async ({
         category,
         message: null,
       };
+    }
+
+    if (stream) {
+      if (!response.headers.get("content-type")?.includes("text/event-stream") || !response.body) {
+        return { ok: false, category: "malformed_response" };
+      }
+      return { ok: true, stream: response.body };
     }
 
     let data;
@@ -88,11 +114,18 @@ export const askAssistantAI = async ({
       };
     }
 
+    const safeRoute = extractSafeNavigationRoute({
+      explicitSystemRoute: data.route,
+      allowSourceRoutes: false,
+      allowedRoutes: ALLOWED_APP_ROUTES,
+    });
+
     return {
       ok: true,
       text: data.reply,
+      route: safeRoute,
       refused: data.refused === true,
-      route: data.route,
+      notInLesson: data.notInLesson === true,
     };
   } catch (error) {
     const category =
